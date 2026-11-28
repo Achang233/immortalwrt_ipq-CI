@@ -4,10 +4,13 @@
 #CI项目
 name: QCA-OWRT
 
-# 独立的 owrt 试编译入口，仅手动触发。
+# 独立的 owrt 编译入口，跟随 Auto-Clean 调度，也支持手动触发。
 # 发布标签、文件名和缓存由 WRT_BRANCH=owrt 与 main 隔离。
 #CI计划
 on:
+  workflow_run:
+    workflows: [Auto-Clean]
+    types: [completed]
   #手动编译
   workflow_dispatch:
     inputs:
@@ -27,6 +30,7 @@ permissions: write-all
 #CI任务
 jobs:
   config:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     name: ${{matrix.CONFIG}}
     strategy:
       fail-fast: false
