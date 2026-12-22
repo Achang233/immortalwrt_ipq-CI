@@ -174,6 +174,12 @@ jobs:
           $GITHUB_WORKSPACE/Scripts/Settings.sh
           bash "$GITHUB_WORKSPACE/Scripts/prepare-build-host.sh"
 
+          if [[ "$WRT_TEST" != 'true' && -f tools/rust/Makefile ]]; then
+            printf '%s\n' CONFIG_RUST_TOOLCHAINOPTS=y CONFIG_RUST_TOOLCHAIN_PREBUILT=y \
+              '# CONFIG_KERNEL_RUST is not set' '# CONFIG_BUILD_BINDGEN is not set' \
+              '# CONFIG_USE_CBINDGEN is not set' '# CONFIG_USE_CORROSION is not set' \
+              '# CONFIG_RUST_PREFER_DYNAMIC is not set' >> .config
+          fi
           make defconfig -j$(nproc) && make clean -j$(nproc)
 
       - name: Install Athena Rust Toolchain
@@ -193,6 +199,11 @@ jobs:
             "$GITHUB_WORKSPACE/wrt/package/JDC-AX6600-Athena-LED-Controller" \
             "$GITHUB_WORKSPACE/wrt" "$RUNNER_TEMP/athena-target" \
             2>&1 | tee "$GITHUB_WORKSPACE/wrt/athena-build.log"
+
+      - name: Prepare OpenWrt Rust Toolchain
+        if: ${{ !inputs.WRT_TEST }}
+        working-directory: ./wrt
+        run: bash "$GITHUB_WORKSPACE/Scripts/prepare-rust.sh"
 
       - name: Download Packages
         if: ${{ !inputs.WRT_TEST }}
