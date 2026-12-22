@@ -66,6 +66,9 @@ jobs:
     name: ${{inputs.WRT_SOURCE}}
     # 初始化脚本支持 Ubuntu 24.04，固定版本以避免 latest 自动迁移。
     runs-on: ubuntu-24.04
+    outputs:
+      toolchain_cache_prefix: ${{steps.toolchain-key.outputs.prefix}}
+      toolchain_cache_key: ${{steps.toolchain-key.outputs.key}}
     defaults:
       run:
         shell: bash
@@ -125,8 +128,7 @@ jobs:
         run: |
           find ./ -maxdepth 3 -type f -iregex ".*\(txt\|sh\)$" -exec dos2unix {} \; -exec chmod +x {} \;
 
-      # 只缓存编译器结果；不跨版本恢复 staging_dir 或伪造工具链时间戳。
-      - name: Restore Build Cache
+      - name: Restore Compiler Cache
         id: cache-restore
         if: ${{ !inputs.WRT_TEST }}
         uses: actions/cache/restore@v4
@@ -205,6 +207,52 @@ jobs:
         working-directory: ./wrt
         run: bash "$GITHUB_WORKSPACE/Scripts/prepare-rust.sh"
 
+      - name: Identify Toolchain Cache
+        id: toolchain-key
+        if: ${{ !inputs.WRT_TEST }}
+        working-directory: ./wrt
+        run: |
+          shopt -s inherit_errexit
+          prefix="toolchain-v1-${WRT_CACHE_PREFIX#ccache-v2-}"
+          inputs=$(
+            {
+              printf '%s\n' "$WRT_HASH" "${ImageOS:?}" "${ImageVersion:?}" "$(pwd -P)"
+              git -C "$GITHUB_WORKSPACE" rev-parse HEAD
+              sha256sum .config feeds.conf.default "$GITHUB_WORKSPACE/build-reports/rust-toolchain.txt"
+              for feed in feeds/*; do
+                if [[ -e "$feed/.git" ]]; then
+                  printf '%s ' "$feed"
+                  git -C "$feed" rev-parse HEAD
+                fi
+              done
+              dpkg-query -W -f='${Package} ${Version}\n' | LC_ALL=C sort
+            }
+          )
+          fingerprint=$(printf '%s\n' "$inputs" | sha256sum | cut -d ' ' -f 1)
+          printf 'prefix=%s\nkey=%s-%s\n' "$prefix" "$prefix" "$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Toolchain Cache
+        id: toolchain-restore
+        if: ${{ !inputs.WRT_TEST }}
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{steps.toolchain-key.outputs.key}}
+          path: |
+            ./wrt/staging_dir/host
+            ./wrt/staging_dir/toolchain-*
+
+      - name: Prepare Cached Toolchain
+        if: ${{ steps.toolchain-restore.outputs.cache-hit == 'true' }}
+        working-directory: ./wrt
+        run: |
+          # The key covers the current inputs. Refresh only aggregate stamps
+          # so OpenWrt can recognize them after the fresh source checkout.
+          shopt -s nullglob
+          host_stamps=(staging_dir/host/stamp/.tools_compile*)
+          toolchain_stamps=(staging_dir/toolchain-*/stamp/.toolchain_compile)
+          (( ${#host_stamps[@]} > 0 && ${#toolchain_stamps[@]} == 1 ))
+          touch -c -- "${host_stamps[@]}" "${toolchain_stamps[@]}"
+
       - name: Download Packages
         if: ${{ !inputs.WRT_TEST }}
         run: |
@@ -237,12 +285,21 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: Save Build Cache
+      - name: Save Compiler Cache
         if: ${{ !inputs.WRT_TEST && success() && steps.cache-restore.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           key: ${{steps.cache-restore.outputs.cache-primary-key}}
           path: ./wrt/.ccache
+
+      - name: Save Toolchain Cache
+        if: ${{ !inputs.WRT_TEST && success() && steps.toolchain-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          key: ${{steps.toolchain-key.outputs.key}}
+          path: |
+            ./wrt/staging_dir/host
+            ./wrt/staging_dir/toolchain-*
 
       - name: Machine Information
         if: ${{ always() }}
@@ -323,3 +380,30 @@ jobs:
             ./wrt/athena-build.log
             ./wrt/athena-build.json
             ./wrt/logs/
+
+  toolchain-cache-rollover:
+    needs: core
+    if: ${{ !inputs.WRT_TEST && needs.core.result == 'success' && needs.core.outputs.toolchain_cache_key != '' }}
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: toolchain-cache-rollover-${{github.ref}}-${{needs.core.outputs.toolchain_cache_prefix}}
+      cancel-in-progress: false
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{secrets.GITHUB_TOKEN}}
+      CACHE_PREFIX: ${{needs.core.outputs.toolchain_cache_prefix}}
+      CACHE_KEY: ${{needs.core.outputs.toolchain_cache_key}}
+    steps:
+      - name: Retire Older Toolchain Caches
+        shell: bash
+        run: |
+          caches=$(gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" \
+            --key "$CACHE_PREFIX-" --limit 100 --json id,key,createdAt)
+          jq -r --arg key "$CACHE_KEY" '
+            (map(select(.key == $key)) | first | .createdAt) as $current
+            | select($current != null)
+            | .[] | select(.createdAt < $current) | .id
+          ' <<< "$caches" | while read -r id; do
+            gh cache delete "$id" --repo "$GITHUB_REPOSITORY"
+          done
